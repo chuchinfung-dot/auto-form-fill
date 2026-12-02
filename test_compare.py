@@ -4,6 +4,7 @@ import unittest
 
 from compare import build_summary, compare_documents
 from ocr_parse import (
+    _collect_lines,
     parse_card_fields,
     parse_permit_fields,
     _find_chinese_name,
@@ -191,6 +192,57 @@ class TestLayoutParsing(unittest.TestCase):
         self.assertEqual(parsed["permit_number"], "H12345678")
         self.assertEqual(parsed["dob"], "1990-05-12")
         self.assertEqual(parsed["gender"], "M")
+
+
+class TestNumberStrip(unittest.TestCase):
+    """Real IVE number strip: 2188 <student no> 5 <programme code>."""
+
+    def test_student_number_is_the_middle_digit_group(self):
+        # Three real cards share EG114403; only the middle group differs.
+        rows = _collect_lines(_mk_ocr([
+            ("2188", 141, 795, 60, 40, 0.99),
+            ("25001661", 292, 790, 170, 40, 1.00),
+            ("5", 700, 792, 15, 40, 1.00),
+            ("EG114403", 769, 783, 110, 40, 0.99),
+        ]))
+        self.assertEqual(_find_student_number(rows), "25001661")
+
+    def test_merged_strip_is_split_back(self):
+        # OCR merges the whole strip into one run at 2x scale.
+        rows = _collect_lines(_mk_ocr([("21882501958355", 149, 667, 442, 50, 1.00)]))
+        self.assertEqual(_find_student_number(rows), "250195835")
+
+    def test_programme_code_is_never_a_student_number(self):
+        # EG114403 appears on every card of this programme.
+        rows = _collect_lines(_mk_ocr([("EG114403", 769, 783, 110, 40, 1.00)]))
+        self.assertEqual(_find_student_number(rows), "")
+
+    def test_letter_prefixed_number_still_accepted(self):
+        rows = _collect_lines(_mk_ocr([("S1234567", 380, 400, 200, 30, 0.99)]))
+        self.assertEqual(_find_student_number(rows), "S1234567")
+
+    def test_three_letter_label_fragment_is_not_joined_to_name(self):
+        # "ARD" comes from the rotated STUDENT CARD text on real photos.
+        rows = _mk_ocr([
+            ("LAI ManKit", 611, 180, 330, 60, 0.93),
+            ("黎文杰", 605, 253, 190, 78, 0.99),
+            ("ARD", 1490, 189, 70, 220, 0.99),
+        ])
+        parsed = parse_card_fields(rows)
+        self.assertEqual(parsed["surname"], "Lai")
+        self.assertEqual(parsed["given_name"], "Man Kit")
+
+    def test_garbled_programme_first_line_still_recognised(self):
+        # The photo misspells "Diploma"/"Computer"; the first word decides.
+        rows = _mk_ocr([
+            ("Higher Dipisma in Computo", 594, 406, 310, 56, 0.87),
+            ("and Electronie Encineering", 593, 456, 295, 62, 0.90),
+        ])
+        parsed = parse_card_fields(rows)
+        self.assertEqual(
+            parsed["programme"],
+            "Higher Dipisma in Computo and Electronie Encineering",
+        )
 
 
 class TestPermitParse(unittest.TestCase):

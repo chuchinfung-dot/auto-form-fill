@@ -68,6 +68,13 @@ CHINESE_LABEL_WORDS = {
     "中文名", "往来内地通行证", "港澳居民",
 }
 
+# A programme line almost always starts with one of these. OCR may garble
+# the rest ("Higher Dipisma in Computo"), so the first word decides.
+STRONG_STARTERS = (
+    "higher", "diploma", "bachelor", "master", "foundation", "degree",
+    "certificate", "advanced", "graduate", "doctorate", "doctoral",
+)
+
 # Words that appear on cards as labels. OCR fragments of these ("Tudent" from
 # "Student") must not be mistaken for a person's name.
 LABEL_WORDS = {
@@ -240,7 +247,7 @@ def _within_one_edit(a: str, b: str) -> bool:
 
 def _is_label_like(word: str) -> bool:
     w = word.lower()
-    if len(w) < 4:
+    if len(w) < 3:
         return False
     return any(_within_one_edit(w, lbl) for lbl in LABEL_WORDS)
 
@@ -300,7 +307,13 @@ def _looks_like_programme(text: str) -> bool:
         return False
     if STUDENT_NO_RE.search(text):
         return False
-    return any(h in t for h in PROGRAMME_HINTS)
+    if any(h in t for h in PROGRAMME_HINTS):
+        return True
+    first = t.split()[0] if t.split() else ""
+    return any(
+        _within_one_edit(first, st) for st in STRONG_STARTERS
+        if abs(len(first) - len(st)) <= 1
+    )
 
 
 def split_name(full_name: str) -> tuple[str, str]:
@@ -315,12 +328,36 @@ def split_name(full_name: str) -> tuple[str, str]:
 
 
 def _find_student_number(lines: list[dict[str, Any]]) -> str:
+    """The student number is the pure-digit group in the card's number strip.
+
+    Observed on three real cards of the same programme:
+
+        2188 250195835 5 EG114403   (SO Long Yin)
+        2188 25001661  5 EG114403   (LAI Man Kit)
+
+    The middle group varies per person, EG114403 is identical on every card
+    and is the programme code, so an EG-shaped code is never a student
+    number. OCR sometimes merges the whole strip into one long digit run;
+    that is split by the strip's fixed shape.
+    """
+    for ln in sorted(lines, key=lambda x: -x["conf"]):
+        for run in re.findall(r"\d+", ln["text"].replace(" ", "")):
+            if 8 <= len(run) <= 12:
+                return run
+            if len(run) in (13, 14):
+                m = re.fullmatch(r"(\d{4})(\d{8,9})(\d)", run)
+                if m:
+                    return m.group(2)
+
+    # Letter-prefixed numbers (S1234567) when no digit run exists.
     for ln in sorted(lines, key=lambda x: -x["conf"]):
         raw = ln["text"].replace(" ", "")
-        for candidate in (raw, raw.translate(_ID_REPAIR), ln["text"]):
-            m = STUDENT_NO_RE.search(candidate)
-            if m:
-                return (m.group(1) or m.group(2)).upper()
+        for cand in (raw, raw.translate(_ID_REPAIR)):
+            for m in re.finditer(r"[A-Z]{1,4}\d{6,10}", cand, re.I):
+                code = m.group(0).upper()
+                if re.fullmatch(r"[A-Z]{2}\d{6}", code):
+                    continue  # programme code, not a student number
+                return code
     return ""
 
 
