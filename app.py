@@ -13,6 +13,7 @@ import streamlit as st
 
 from compare import STATUS_LABELS, build_summary, compare_documents
 from detect import bgr_to_rgb, decode_upload, detect_card_region
+from doc_type import LABELS, classify_document
 from ocr_parse import ocr_and_parse, ocr_and_parse_permit
 
 st.set_page_config(page_title="Student Document Pre-check", page_icon="🪪", layout="wide")
@@ -62,6 +63,8 @@ DEFAULTS: dict[str, Any] = {
     "confidence_permit": {},
     "low_conf_card": [],
     "low_conf_permit": [],
+    "doc_check_card": None,
+    "doc_check_permit": None,
     "ocr_done": False,
 }
 
@@ -98,31 +101,87 @@ def _permit_record() -> dict[str, Any]:
     }
 
 
+def _slot_accepted(check: Optional[dict[str, Any]], expected: str) -> bool:
+    """Accept a correctly typed document, or an unidentifiable one."""
+    if check is None:
+        return False
+    return check["type"] in (expected, "unknown")
+
+
+def _slot_issue(check: Optional[dict[str, Any]], expected: str) -> Optional[str]:
+    if check is None or _slot_accepted(check, expected):
+        return None
+    return (
+        f"expects {LABELS[expected]}, but the image looks like "
+        f"{LABELS[check['type']]} (matched: {', '.join(check['cues'])})"
+    )
+
+
+def _show_type_badge(check: Optional[dict[str, Any]], expected: str) -> None:
+    if check is None:
+        return
+    if check["type"] == expected:
+        st.caption(f"✅ Detected: {LABELS[expected]}")
+    elif check["type"] == "unknown":
+        st.caption("❓ Document type could not be verified — please double-check.")
+    else:
+        st.error(
+            f"❌ Wrong document: this slot expects {LABELS[expected]}, "
+            f"but the image looks like {LABELS[check['type']]}."
+        )
+
+
 def _run_ocr_on_cards(card_bgr, permit_bgr) -> None:
     with st.spinner("Running OCR (first run may download models)…"):
         card = ocr_and_parse(card_bgr)
         permit = ocr_and_parse_permit(permit_bgr) if permit_bgr is not None else {}
 
-    st.session_state.surname = card.get("surname", "")
-    st.session_state.given_name = card.get("given_name", "")
-    st.session_state.student_number = card.get("student_number", "")
-    st.session_state.programme = card.get("programme", "")
-    st.session_state.student_chinese_name = card.get("chinese_name", "")
     st.session_state.raw_lines_card = card.get("raw_lines", [])
     st.session_state.confidence_card = card.get("confidence", {})
     st.session_state.low_conf_card = card.get("low_confidence", [])
     st.session_state.card_rgb = bgr_to_rgb(card_bgr)
+    st.session_state.doc_check_card = classify_document(st.session_state.raw_lines_card)
+
+    if _slot_accepted(st.session_state.doc_check_card, "student_card"):
+        st.session_state.surname = card.get("surname", "")
+        st.session_state.given_name = card.get("given_name", "")
+        st.session_state.student_number = card.get("student_number", "")
+        st.session_state.programme = card.get("programme", "")
+        st.session_state.student_chinese_name = card.get("chinese_name", "")
+    else:
+        # A rejected image must not leave its values in the form.
+        for k in ("surname", "given_name", "student_number", "programme",
+                  "student_chinese_name"):
+            st.session_state[k] = ""
 
     if permit_bgr is not None:
-        st.session_state.permit_chinese_name = permit.get("chinese_name", "")
-        st.session_state.permit_english_name = permit.get("english_name", "")
-        st.session_state.permit_number = permit.get("permit_number", "")
-        st.session_state.dob = permit.get("dob", "")
-        st.session_state.gender = permit.get("gender", "")
         st.session_state.raw_lines_permit = permit.get("raw_lines", [])
         st.session_state.confidence_permit = permit.get("confidence", {})
         st.session_state.low_conf_permit = permit.get("low_confidence", [])
         st.session_state.permit_rgb = bgr_to_rgb(permit_bgr)
+        st.session_state.doc_check_permit = classify_document(
+            st.session_state.raw_lines_permit
+        )
+        if _slot_accepted(st.session_state.doc_check_permit, "home_return_permit"):
+            st.session_state.permit_chinese_name = permit.get("chinese_name", "")
+            st.session_state.permit_english_name = permit.get("english_name", "")
+            st.session_state.permit_number = permit.get("permit_number", "")
+            st.session_state.dob = permit.get("dob", "")
+            st.session_state.gender = permit.get("gender", "")
+        else:
+            for k in ("permit_chinese_name", "permit_english_name",
+                      "permit_number", "dob", "gender"):
+                st.session_state[k] = ""
+    else:
+        # No permit uploaded: drop stale values from a previous run.
+        st.session_state.doc_check_permit = None
+        st.session_state.raw_lines_permit = []
+        st.session_state.confidence_permit = {}
+        st.session_state.low_conf_permit = []
+        st.session_state.permit_rgb = None
+        for k in ("permit_chinese_name", "permit_english_name",
+                  "permit_number", "dob", "gender"):
+            st.session_state[k] = ""
 
     st.session_state.ocr_done = True
 
@@ -185,9 +244,11 @@ def _render_inputs() -> None:
     if st.session_state.card_rgb is not None:
         st.markdown("**Student-card crop used for OCR**")
         st.image(st.session_state.card_rgb, width="stretch")
+        _show_type_badge(st.session_state.doc_check_card, "student_card")
     if st.session_state.permit_rgb is not None:
         st.markdown("**Permit crop used for OCR**")
         st.image(st.session_state.permit_rgb, width="stretch")
+        _show_type_badge(st.session_state.doc_check_permit, "home_return_permit")
     if st.session_state.raw_lines_card:
         with st.expander("Raw OCR lines — student card"):
             for line in st.session_state.raw_lines_card:
@@ -254,6 +315,40 @@ def _render_comparison() -> None:
         return
 
     st.subheader("3. Field comparison & summary")
+
+    issues = []
+    card_issue = _slot_issue(st.session_state.doc_check_card, "student_card")
+    if card_issue:
+        issues.append(f"**Student card slot** — {card_issue}")
+    permit_issue = _slot_issue(
+        st.session_state.doc_check_permit, "home_return_permit"
+    )
+    if permit_issue:
+        issues.append(f"**Home Return Permit slot** — {permit_issue}")
+
+    if issues:
+        st.error(
+            "🚫 Document rejected — does not match the expected type:\n\n"
+            + "\n".join(f"- {issue}" for issue in issues)
+            + "\n\nComparison is skipped until the correct document is "
+            "uploaded in each slot."
+        )
+        return
+
+    unknown_slots = [
+        label
+        for label, check in (
+            ("student card", st.session_state.doc_check_card),
+            ("Home Return Permit", st.session_state.doc_check_permit),
+        )
+        if check is not None and check["type"] == "unknown"
+    ]
+    if unknown_slots:
+        st.warning(
+            "❓ Could not verify the document type in: "
+            + ", ".join(unknown_slots)
+            + ". Fields were filled anyway — please review them carefully."
+        )
 
     low_lines = [
         f"Student card — {FIELD_LABELS.get(k, k)} "

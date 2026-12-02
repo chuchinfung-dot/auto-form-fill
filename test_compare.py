@@ -3,6 +3,7 @@
 import unittest
 
 from compare import build_summary, compare_documents
+from doc_type import classify_document
 from ocr_parse import (
     _collect_lines,
     parse_card_fields,
@@ -192,6 +193,49 @@ class TestLayoutParsing(unittest.TestCase):
         self.assertEqual(parsed["permit_number"], "H12345678")
         self.assertEqual(parsed["dob"], "1990-05-12")
         self.assertEqual(parsed["gender"], "M")
+
+
+class TestDocumentType(unittest.TestCase):
+    """Each image must be identified before its fields are trusted."""
+
+    STUDENT_LINES = [
+        "IVE", "STUDENT", "CARD", "SO LongYin",
+        "Higher Diploma in Computer", "Valid Through 08.2027 Full Time",
+        "Member of VTC Group",
+    ]
+    PERMIT_LINES = [
+        "港澳居民来往内地通行证", "苏朗言", "出生日期", "有效期限",
+        "签发机关", "中华人民共和国出入境管理局", "证件号码", "H61089371",
+    ]
+
+    def test_student_card_recognised(self):
+        r = classify_document(self.STUDENT_LINES)
+        self.assertEqual(r["type"], "student_card")
+        self.assertTrue(r["cues"])
+
+    def test_home_return_permit_recognised(self):
+        r = classify_document(self.PERMIT_LINES)
+        self.assertEqual(r["type"], "home_return_permit")
+        self.assertTrue(r["cues"])
+
+    def test_wrong_slot_is_detectable(self):
+        # A student card in the permit slot (and vice versa) is what the
+        # UI rejects: the classified type never equals the slot's type.
+        self.assertNotEqual(
+            classify_document(self.STUDENT_LINES)["type"], "home_return_permit"
+        )
+        self.assertNotEqual(
+            classify_document(self.PERMIT_LINES)["type"], "student_card"
+        )
+
+    def test_hong_kong_id_card_recognised(self):
+        r = classify_document(
+            ["香港特別行政區", "身份證", "IDENTITY CARD", "H1234567"]
+        )
+        self.assertEqual(r["type"], "hong_kong_id_card")
+
+    def test_unrelated_image_is_unknown(self):
+        self.assertEqual(classify_document(["hello", "world 123"])["type"], "unknown")
 
 
 class TestNumberStrip(unittest.TestCase):
